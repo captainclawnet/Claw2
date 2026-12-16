@@ -1,0 +1,526 @@
+# Mirrored to captainclawnet/Claw2 as .github/workflows/release.yml by tools/PublishWeb.py.
+#
+# Builds the latest private Zax37/Claw2 master for every platform and publishes a GitHub
+# Release here. Running in this public repository keeps Actions minutes free.
+#
+# Privacy rules for this file, because the source is private and these logs are public:
+# - Source is read with the CLAW2_SOURCE_TOKEN secret (fine-grained, Zax37/Claw2 Contents: read).
+#   It lives in the "release" environment, which only the main branch may use.
+# - Compiler output goes through scripts/quiet-build.sh: failures print headlines only.
+# - No actions/cache and no upload-artifact: both would expose build intermediates. Each job
+#   uploads only final binaries to a draft release, which the public cannot see. A failed or
+#   cancelled run deletes the draft.
+# - Only workflow_dispatch triggers it, so pull requests from forks never run it.
+name: Release game builds
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version MAJOR.MINOR.PATCH (blank = cmake/ProjectVersion.txt, or the next patch after the latest release)
+        required: false
+        default: ''
+permissions: {}
+concurrency:
+  group: game-release
+  cancel-in-progress: false
+env:
+  SOURCE_REPOSITORY: Zax37/Claw2
+  SOURCE_BRANCH: master
+  CMAKE_VERSION: '4.2.x'
+
+jobs:
+  prepare:
+    if: github.repository == 'captainclawnet/Claw2' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Resolve source commit and release version
+        id: version
+        env:
+          SOURCE_TOKEN: ${{ secrets.CLAW2_SOURCE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SOURCE_TOKEN" ]] || { echo '::error::Add the CLAW2_SOURCE_TOKEN secret to the release environment.'; exit 1; }
+          api() { curl -fsSL -H "Authorization: Bearer $SOURCE_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28" "$@"; }
+          sha=$(api -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$SOURCE_REPOSITORY/commits/$SOURCE_BRANCH")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Could not read the source commit.'; exit 1; }
+          base=$(api -H 'Accept: application/vnd.github.raw' "https://api.github.com/repos/$SOURCE_REPOSITORY/contents/cmake/ProjectVersion.txt?ref=$sha" | tr -d '\r\n ')
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases" > "$RUNNER_TEMP/releases.json"
+          version=$(BASE="$base" python3 - "$RUNNER_TEMP/releases.json" <<'EOF'
+          import json, os, re, sys
+          def parse(text):
+              match = re.fullmatch(r'v?(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})', text.strip())
+              return tuple(map(int, match.groups())) if match else None
+          releases = [release for page in json.load(open(sys.argv[1])) for release in page]
+          existing = [v for v in (parse(r['tag_name']) for r in releases if r['tag_name'].startswith('v')) if v]
+          latest = max(existing) if existing else None
+          base = parse(os.environ['BASE'])
+          if not base:
+              sys.exit('cmake/ProjectVersion.txt must contain MAJOR.MINOR.PATCH')
+          requested = os.environ.get('INPUT_VERSION', '').strip()
+          if requested:
+              version = parse(requested)
+              if not version:
+                  sys.exit('The version input must be MAJOR.MINOR.PATCH')
+              if latest and version <= latest:
+                  sys.exit('Version %d.%d.%d is not newer than the latest release %d.%d.%d' % (*version, *latest))
+          elif not latest or base > latest:
+              version = base
+          else:
+              version = (latest[0], latest[1], latest[2] + 1)
+          print('%d.%d.%d' % version)
+          EOF
+          )
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Release v$version from ${sha:0:12}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft --target main \
+            --title "Claw 2 $VERSION" \
+            --notes "Game builds for every platform. Installed games offer this update at startup; the web version at https://captainclawnet.github.io/Claw2/ is already updated. Assets download from their own releases on first launch."
+
+  windows:
+    needs: prepare
+    runs-on: windows-2025
+    environment: release
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CLAW_LEADERBOARD_API: ${{ vars.CLAW_LEADERBOARD_API }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: public, sparse-checkout: scripts, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.CLAW2_SOURCE_TOKEN }}
+          path: source
+          submodules: recursive
+          lfs: false
+          persist-credentials: false
+      - name: Fetch the Windows Discord SDK from Git LFS
+        working-directory: source
+        env: {SOURCE_TOKEN: '${{ secrets.CLAW2_SOURCE_TOKEN }}'}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\n'); echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" lfs pull \
+            --include="lib/discord_social_sdk/bin/release/discord_partner_sdk.dll,lib/discord_social_sdk/lib/release/discord_partner_sdk.lib"
+          printf '%s\n' "$VERSION" > cmake/ProjectVersion.txt
+      - uses: jwlawson/actions-setup-cmake@v2
+        with: {cmake-version: '${{ env.CMAKE_VERSION }}'}
+      - name: Build
+        working-directory: source
+        run: |
+          [[ -n "$CLAW_LEADERBOARD_API" ]] || unset CLAW_LEADERBOARD_API
+          bash ../public/scripts/quiet-build.sh cmake -S . -B build/release -G "Visual Studio 18 2026" -A x64 \
+            -DCLAW_BUILD_GAME=ON -DCLAW_DISCORD=ON -DCLAW_SELF_UPDATE=ON -DBUILD_TESTING=OFF -DBUILD_GRUNTZ=OFF
+          bash ../public/scripts/quiet-build.sh cmake --build build/release --config Release --target Claw2 --parallel
+      - name: Package and upload
+        working-directory: source
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          set -euo pipefail
+          # Windows ships as one executable: assets and the delay-loaded Discord SDK
+          # download beside it on first launch. The updater replaces this same file.
+          mkdir -p ../dist
+          cp build/release/Release/Claw2.exe ../dist/Claw2-windows-x64.exe
+          gh release upload "v$VERSION" ../dist/Claw2-windows-x64.exe --repo "$GITHUB_REPOSITORY"
+
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CLAW_LEADERBOARD_API: ${{ vars.CLAW_LEADERBOARD_API }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: public, sparse-checkout: scripts, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.CLAW2_SOURCE_TOKEN }}
+          path: source
+          submodules: recursive
+          lfs: false
+          persist-credentials: false
+      - name: Fetch the Linux Discord SDK from Git LFS
+        working-directory: source
+        env: {SOURCE_TOKEN: '${{ secrets.CLAW2_SOURCE_TOKEN }}'}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0); echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" lfs pull \
+            --include="lib/discord_social_sdk/lib/release/libdiscord_partner_sdk.so"
+          printf '%s\n' "$VERSION" > cmake/ProjectVersion.txt
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build libcurl4-openssl-dev libssl-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libgles2-mesa-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libdbus-1-dev libudev-dev libibus-1.0-dev > /dev/null
+      - uses: jwlawson/actions-setup-cmake@v2
+        with: {cmake-version: '${{ env.CMAKE_VERSION }}'}
+      - name: Build
+        working-directory: source
+        run: |
+          [[ -n "$CLAW_LEADERBOARD_API" ]] || unset CLAW_LEADERBOARD_API
+          bash ../public/scripts/quiet-build.sh cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS=-fno-diagnostics-show-caret -DCLAW_BUILD_GAME=ON -DCLAW_DISCORD=ON \
+            -DCLAW_SELF_UPDATE=ON -DBUILD_TESTING=OFF
+          bash ../public/scripts/quiet-build.sh cmake --build build/release --target Claw2
+      - name: Package and upload
+        working-directory: source
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          set -euo pipefail
+          out=build/release
+          mkdir -p ../dist/Claw2
+          cp "$out/Claw2" "$out/libclaw_discord_backend.so" "$out/libdiscord_partner_sdk.so" \
+            "$out/discord-social-sdk-notices.txt" ../dist/Claw2/
+          cp assets/app/generated/Claw2.png ../dist/Claw2/
+          cp "$out/Claw2" ../dist/Claw2-linux-x64
+          cp "$out/libclaw_discord_backend.so" ../dist/libclaw_discord_backend-linux-x64.so
+          tar -C ../dist -czf ../dist/Claw2-linux-x64.tar.gz Claw2
+          gh release upload "v$VERSION" ../dist/Claw2-linux-x64.tar.gz ../dist/Claw2-linux-x64 \
+            ../dist/libclaw_discord_backend-linux-x64.so --repo "$GITHUB_REPOSITORY"
+
+  macos:
+    needs: prepare
+    runs-on: macos-15
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CLAW_LEADERBOARD_API: ${{ vars.CLAW_LEADERBOARD_API }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: public, sparse-checkout: scripts, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.CLAW2_SOURCE_TOKEN }}
+          path: source
+          submodules: recursive
+          lfs: false
+          persist-credentials: false
+      - name: Fetch the macOS Discord SDK from Git LFS
+        working-directory: source
+        env: {SOURCE_TOKEN: '${{ secrets.CLAW2_SOURCE_TOKEN }}'}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\n'); echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" lfs pull \
+            --include="lib/discord_social_sdk/lib/release/libdiscord_partner_sdk.dylib"
+          printf '%s\n' "$VERSION" > cmake/ProjectVersion.txt
+      - uses: jwlawson/actions-setup-cmake@v2
+        with: {cmake-version: '${{ env.CMAKE_VERSION }}'}
+      - name: Build
+        working-directory: source
+        run: |
+          [[ -n "$CLAW_LEADERBOARD_API" ]] || unset CLAW_LEADERBOARD_API
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          bash ../public/scripts/quiet-build.sh cmake -S . -B build/release -G 'Unix Makefiles' -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$(xcrun --find clang)" -DCMAKE_CXX_COMPILER="$(xcrun --find clang++)" \
+            -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DCMAKE_CXX_FLAGS=-fno-caret-diagnostics -DCLAW_BUILD_GAME=ON -DCLAW_DISCORD=ON \
+            -DCLAW_SELF_UPDATE=ON -DBUILD_TESTING=OFF
+          bash ../public/scripts/quiet-build.sh cmake --build build/release --target Claw2 --parallel 4
+      - name: Sign, package and upload
+        working-directory: source
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          set -euo pipefail
+          app=build/release/Claw2.app
+          [[ "$(lipo -archs "$app/Contents/MacOS/Claw2")" == arm64 ]]
+          # Ad-hoc signature until a Developer ID certificate and notarization are configured.
+          codesign --force --deep --sign - "$app"
+          codesign --verify --strict "$app"
+          mkdir -p ../dist/Claw2
+          ditto "$app" ../dist/Claw2/Claw2.app
+          (cd ../dist && ditto -c -k --sequesterRsrc --keepParent Claw2 Claw2-macos-arm64.zip)
+          gh release upload "v$VERSION" ../dist/Claw2-macos-arm64.zip --repo "$GITHUB_REPOSITORY"
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CLAW_LEADERBOARD_API: ${{ vars.CLAW_LEADERBOARD_API }}
+      CLAW_POSTHOG_TOKEN: ${{ vars.CLAW_POSTHOG_TOKEN }}
+      CLAW_POSTHOG_HOST: ${{ vars.CLAW_POSTHOG_HOST }}
+      NDK_VERSION: 28.2.13676358
+    steps:
+      - name: Check release signing key
+        id: key
+        env: {KEYSTORE: '${{ secrets.ANDROID_KEYSTORE_BASE64 }}'}
+        run: |
+          if [[ -z "$KEYSTORE" ]]; then
+            echo '::warning::Android skipped: add ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD so updates install over earlier versions.'
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+        with: {path: public, sparse-checkout: scripts, persist-credentials: false}
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.CLAW2_SOURCE_TOKEN }}
+          path: source
+          submodules: recursive
+          lfs: false
+          persist-credentials: false
+      - name: Fetch the Android Discord SDK from Git LFS
+        if: steps.key.outputs.present == 'true'
+        working-directory: source
+        env: {SOURCE_TOKEN: '${{ secrets.CLAW2_SOURCE_TOKEN }}'}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0); echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" lfs pull \
+            --include="lib/discord_social_sdk/lib/release/discord_partner_sdk.aar"
+          printf '%s\n' "$VERSION" > cmake/ProjectVersion.txt
+      - uses: actions/setup-java@v4
+        if: steps.key.outputs.present == 'true'
+        with: {distribution: temurin, java-version: '17'}
+      - uses: jwlawson/actions-setup-cmake@v2
+        if: steps.key.outputs.present == 'true'
+        with: {cmake-version: '${{ env.CMAKE_VERSION }}'}
+      - name: Install Android SDK packages
+        if: steps.key.outputs.present == 'true'
+        run: |
+          sudo apt-get install -y -qq ninja-build > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" "ndk;$NDK_VERSION" > /dev/null
+      - name: Build and sign
+        if: steps.key.outputs.present == 'true'
+        working-directory: source
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CLAW_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          CLAW_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CLAW_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          for name in CLAW_LEADERBOARD_API CLAW_POSTHOG_TOKEN CLAW_POSTHOG_HOST CLAW_ANDROID_KEY_PASSWORD CLAW_ANDROID_KEY_ALIAS; do
+            [[ -n "${!name}" ]] || unset "$name"
+          done
+          printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          bash ../public/scripts/quiet-build.sh python3 tools/BuildAndroid.py --sdk "$ANDROID_HOME" \
+            --ndk "$ANDROID_HOME/ndk/$NDK_VERSION" --java-home "$JAVA_HOME" --cmake "$(command -v cmake)" \
+            --jobs 4 --define CLAW_SELF_UPDATE=ON \
+            --keystore "$RUNNER_TEMP/release.keystore" --output ../dist/Claw2-android-arm64.apk
+          rm -f "$RUNNER_TEMP/release.keystore"
+      - name: Upload
+        if: steps.key.outputs.present == 'true'
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: gh release upload "v$VERSION" dist/Claw2-android-arm64.apk --repo "$GITHUB_REPOSITORY"
+
+  ios:
+    needs: prepare
+    runs-on: macos-15
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      bundle_id: ${{ steps.package.outputs.bundle_id }}
+      build_version: ${{ steps.package.outputs.build_version }}
+      min_os: ${{ steps.package.outputs.min_os }}
+      privacy: ${{ steps.package.outputs.privacy }}
+      size: ${{ steps.package.outputs.size }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: public, sparse-checkout: scripts, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.CLAW2_SOURCE_TOKEN }}
+          path: source
+          submodules: recursive
+          lfs: false
+          persist-credentials: false
+      # iOS has Discord off and downloads game assets at runtime, so it needs no Git LFS files.
+      - name: Set the release version
+        working-directory: source
+        run: printf '%s\n' "$VERSION" > cmake/ProjectVersion.txt
+      - uses: jwlawson/actions-setup-cmake@v2
+        with: {cmake-version: '${{ env.CMAKE_VERSION }}'}
+      - name: Build
+        working-directory: source
+        run: |
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          bash ../public/scripts/quiet-build.sh cmake -S . -B build/ios -G Xcode \
+            -DCMAKE_C_COMPILER="$(xcrun --sdk iphoneos --find clang)" -DCMAKE_CXX_COMPILER="$(xcrun --sdk iphoneos --find clang++)" \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_XCODE_GENERATE_SCHEME=ON -DCLAW_BUILD_GAME=ON \
+            -DCLAW_DISCORD=OFF -DCLAW_SELF_UPDATE=ON -DCLAW_ENABLE_TESTS=OFF -DBUILD_TESTING=OFF
+          bash ../public/scripts/quiet-build.sh xcodebuild -project build/ios/Claw2.xcodeproj -target Claw2 -quiet \
+            -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO
+      - name: Package unsigned IPA and upload
+        id: package
+        working-directory: source
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          set -euo pipefail
+          app=build/ios/Release-iphoneos/Claw2.app
+          mkdir -p ../dist/Payload
+          ditto "$app" ../dist/Payload/Claw2.app
+          (cd ../dist && zip -qry Claw2-ios-arm64-unsigned.ipa Payload)
+          gh release upload "v$VERSION" ../dist/Claw2-ios-arm64-unsigned.ipa --repo "$GITHUB_REPOSITORY"
+          # Metadata for the AltStore/SideStore source, which must match the IPA exactly.
+          plutil -convert json -o "$RUNNER_TEMP/info.json" "$app/Info.plist"
+          python3 - "$RUNNER_TEMP/info.json" "../dist/Claw2-ios-arm64-unsigned.ipa" >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, os, sys
+          info = json.load(open(sys.argv[1]))
+          privacy = {k: v for k, v in info.items() if k.endswith('UsageDescription')}
+          print('bundle_id=' + info['CFBundleIdentifier'])
+          print('build_version=' + info['CFBundleVersion'])
+          print('min_os=' + info.get('MinimumOSVersion', '15.0'))
+          print('privacy=' + json.dumps(privacy, separators=(',', ':')))
+          print('size=%d' % os.path.getsize(sys.argv[2]))
+          EOF
+
+  # The web build is replaced on Pages only after every native build succeeded.
+  web:
+    needs: [prepare, windows, linux, macos, android, ios]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      pages: write
+      actions: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CLAW_LEADERBOARD_API: ${{ vars.CLAW_LEADERBOARD_API }}
+      CLAW_POSTHOG_TOKEN: ${{ vars.CLAW_POSTHOG_TOKEN }}
+      CLAW_POSTHOG_HOST: ${{ vars.CLAW_POSTHOG_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: public, sparse-checkout: scripts, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.CLAW2_SOURCE_TOKEN }}
+          path: source
+          submodules: recursive
+          lfs: false
+          persist-credentials: false
+      - run: |
+          printf '%s\n' "$VERSION" > source/cmake/ProjectVersion.txt
+          sudo apt-get install -y -qq ninja-build > /dev/null
+      - uses: mymindstorm/setup-emsdk@v14
+        with: {version: 6.0.13}
+      - uses: jwlawson/actions-setup-cmake@v2
+        with: {cmake-version: '${{ env.CMAKE_VERSION }}'}
+      - name: Build browser and Discord Activity variants
+        working-directory: source
+        run: |
+          set -euo pipefail
+          for name in CLAW_LEADERBOARD_API CLAW_POSTHOG_TOKEN CLAW_POSTHOG_HOST; do
+            [[ -n "${!name}" ]] || unset "$name"
+          done
+          toolchain="$EMSDK/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake"
+          for variant in OAUTH ACTIVITY; do
+            dir=build/web; [[ $variant == ACTIVITY ]] && dir=build/web-activity
+            api=(); [[ $variant == OAUTH && -n "${CLAW_LEADERBOARD_API:-}" ]] && api=(-DCLAW_WEB_DISCORD_API_ORIGIN="$CLAW_LEADERBOARD_API")
+            bash ../public/scripts/quiet-build.sh cmake -S . -B "$dir" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
+              -DCMAKE_BUILD_TYPE=Release -DCLAW_WEB_DISCORD=$variant \
+              -DCLAW_BUILD_GAME=ON "${api[@]}"
+            bash ../public/scripts/quiet-build.sh cmake --build "$dir" --target Claw2
+          done
+      - name: Deploy to GitHub Pages
+        working-directory: source
+        env: {GITHUB_TOKEN: '${{ github.token }}'}
+        run: python3 tools/PublishWeb.py --web build/web --activity build/web-activity --no-workflow-files
+
+  publish:
+    needs: [prepare, windows, linux, macos, android, ios, web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: public, sparse-checkout: scripts, persist-credentials: false}
+      - name: Verify assets and publish the release
+        run: |
+          set -euo pipefail
+          assets=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for name in Claw2-windows-x64.exe Claw2-linux-x64.tar.gz Claw2-linux-x64 \
+                      libclaw_discord_backend-linux-x64.so Claw2-macos-arm64.zip Claw2-ios-arm64-unsigned.ipa; do
+            grep -qx "$name" <<< "$assets" || { echo "::error::Missing release asset $name"; exit 1; }
+          done
+          grep -qx Claw2-android-arm64.apk <<< "$assets" || echo '::warning::Publishing without an Android build.'
+          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+      # iOS players add https://raw.githubusercontent.com/captainclawnet/Claw2/main/altstore.json
+      # to SideStore or AltStore Classic, which then installs and refreshes the game for free.
+      - name: Update the AltStore/SideStore source
+        env:
+          BUNDLE_ID: ${{ needs.ios.outputs.bundle_id }}
+          BUILD_VERSION: ${{ needs.ios.outputs.build_version }}
+          MIN_OS: ${{ needs.ios.outputs.min_os }}
+          PRIVACY: ${{ needs.ios.outputs.privacy }}
+          SIZE: ${{ needs.ios.outputs.size }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/altstore.json?ref=main" --jq .sha 2>/dev/null || true)
+          [[ -z "$sha" ]] || gh api "repos/$GITHUB_REPOSITORY/contents/altstore.json?ref=main" \
+            -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/current.json"
+          python3 public/scripts/AltStoreSource.py --source "$RUNNER_TEMP/current.json" --output "$RUNNER_TEMP/altstore.json" \
+            --version "$VERSION" --build-version "$BUILD_VERSION" --bundle-id "$BUNDLE_ID" --min-os "$MIN_OS" \
+            --privacy "$PRIVACY" --size "$SIZE" --date "$(date -u +%Y-%m-%d)" \
+            --ipa-url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Claw2-ios-arm64-unsigned.ipa"
+          args=(-X PUT "repos/$GITHUB_REPOSITORY/contents/altstore.json" -f branch=main
+                -f message="AltStore source: Claw 2 $VERSION" -f content="$(base64 -w0 "$RUNNER_TEMP/altstore.json")")
+          [[ -z "$sha" ]] || args+=(-f sha="$sha")
+          gh api "${args[@]}" > /dev/null
+
+  # Removes the draft so a failed run leaves nothing behind; rerun the workflow to retry.
+  cleanup:
+    needs: [prepare, windows, linux, macos, android, ios, web, publish]
+    if: always() && needs.prepare.result == 'success' && needs.publish.result != 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if [[ "$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == true ]]; then
+            gh release delete "v$VERSION" --repo "$GITHUB_REPOSITORY" --yes
+          fi

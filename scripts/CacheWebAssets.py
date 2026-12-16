@@ -10,13 +10,16 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 LANGUAGES = ('BR', 'DE', 'EN', 'ES', 'JP', 'PL', 'RU')
-PACKS = ('BaseAssets', 'Strings', *LANGUAGES)
+SEASONS = ('XMAS',)  # Optional: skipped until their repository has a stable release.
+EXTRAS = ('ExtraAssets',)  # On-demand packs (3D model); also optional until published.
+PACKS = ('BaseAssets', 'Strings', *LANGUAGES, *SEASONS, *EXTRAS)
 MAX_FILE = 256 * 1024 * 1024
 PWA_FILES = ('manifest.webmanifest', 'service-worker.js',
              'icons/claw-192.png', 'icons/claw-512.png')
@@ -48,7 +51,8 @@ def download(url, limit, token=None):
 
 
 def validate(manifest, pack, tag):
-    install_root = 'BaseAssets' if pack == 'BaseAssets' else 'LangAssets' if pack == 'Strings' else 'LangAssets/' + pack
+    install_root = (pack if pack == 'BaseAssets' or pack in EXTRAS else 'LangAssets' if pack == 'Strings'
+                    else 'SeasonalAssets/' + pack if pack in SEASONS else 'LangAssets/' + pack)
     if (manifest.get('schema') != 1 or manifest.get('pack') != pack
             or manifest.get('repository') != 'captainclawnet/' + pack
             or manifest.get('install_root') != install_root
@@ -86,7 +90,7 @@ def validate(manifest, pack, tag):
         raise ValueError('Incomplete strings inventory')
 
 
-def build_site(web, output, token=None, check_url=None, fetch=download):
+def build_site(web, output, token=None, check_url=None, fetch=download, local_menu_assets=None):
     # Explicit allowlist prevents stale .data bundles, credentials or local files
     # from entering the published site.
     web_files = {name: (web / name).read_bytes() for name in ('Claw2.html', 'Claw2.js', 'Claw2.wasm')}
@@ -108,7 +112,13 @@ def build_site(web, output, token=None, check_url=None, fetch=download):
         index['activity'] = {name: sha(data) for name, data in activity_files.items()}
     releases = []
     for pack in PACKS:
-        release = json.loads(fetch(f'https://api.github.com/repos/captainclawnet/{pack}/releases/latest', 2*1024*1024, token))
+        try:
+            release = json.loads(fetch(f'https://api.github.com/repos/captainclawnet/{pack}/releases/latest', 2*1024*1024, token))
+        except HTTPError as error:
+            if (pack in SEASONS or pack in EXTRAS) and error.code == 404:
+                print(f'Skipping {pack}: no published release yet', flush=True)
+                continue
+            raise
         tag = release['tag_name']
         if release['draft'] or release['prerelease'] or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
             raise ValueError('Invalid stable release: ' + pack)
@@ -176,6 +186,32 @@ def build_site(web, output, token=None, check_url=None, fetch=download):
             list(workers.map(file, manifest['files']))
         (folder.parent / 'latest.json').write_bytes(raw)
         print(f"Cached {pack} {manifest['tag']}: {len(manifest['files'])} files", flush=True)
+    if local_menu_assets is not None:
+        data = Path(local_menu_assets).read_bytes()
+        override = json.loads(data)
+        if override.get('schema') != 1 or len(override.get('files', [])) != 8:
+            raise ValueError('Invalid local menu preview assets')
+        destinations = [output] + ([output / 'activity'] if activity_files else [])
+        for movie in override.get('movies', []):
+            digest = movie.get('sha256', '')
+            if not re.fullmatch('[a-f0-9]{64}', digest) or movie.get('url') != 'local-movies/' + digest:
+                raise ValueError('Invalid local movie URL')
+            root = Path(local_menu_assets).parent.resolve()
+            source = root / movie['url']
+            if (not source.resolve().is_relative_to(root) or not source.is_file()
+                    or not 0 < source.stat().st_size <= MAX_FILE or source.stat().st_size != movie.get('size')):
+                raise ValueError('Invalid local movie file')
+            with source.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                    raise ValueError('Local movie checksum mismatch')
+            for destination in destinations:
+                target = destination / movie['url']
+                target.parent.mkdir(exist_ok=True)
+                shutil.copyfile(source, target)
+        for destination in destinations:
+            (destination / 'local-menu-assets.json').write_bytes(data)
+            with (destination / 'claw-config.js').open('a', encoding='utf-8') as config:
+                config.write("globalThis.CLAW_LOCAL_MENU_ASSETS_URL = new URL('local-menu-assets.json', document.currentScript.src).href;\n")
     (output / 'release-index.json').write_text(json.dumps(index, separators=(',', ':')) + '\n', encoding='utf-8')
     print(f'Generated Pages site: {output}; asset bytes: {total}')
     return True
@@ -186,8 +222,9 @@ def main():
     parser.add_argument('--web', type=Path, default=Path('web'))
     parser.add_argument('--output', type=Path, default=Path('_site'))
     parser.add_argument('--check-url', help='Skip deployment if this published release-index.json matches')
+    parser.add_argument('--local-menu-assets', type=Path, help='Local preview only: overlay unpublished menu art, strings and movies')
     args = parser.parse_args()
-    changed = build_site(args.web, args.output, os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'), args.check_url)
+    changed = build_site(args.web, args.output, os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'), args.check_url, local_menu_assets=args.local_menu_assets)
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
             stream.write('changed=' + str(changed).lower() + '\n')
