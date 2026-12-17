@@ -451,14 +451,14 @@ jobs:
             [[ -n "${!name}" ]] || unset "$name"
           done
           toolchain="$EMSDK/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake"
-          for variant in OAUTH ACTIVITY; do
-            dir=build/web; [[ $variant == ACTIVITY ]] && dir=build/web-activity
-            api=(); [[ $variant == OAUTH && -n "${CLAW_LEADERBOARD_API:-}" ]] && api=(-DCLAW_WEB_DISCORD_API_ORIGIN="$CLAW_LEADERBOARD_API")
-            bash ../public/scripts/quiet-build.sh cmake -S . -B "$dir" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
-              -DCMAKE_BUILD_TYPE=Release -DCLAW_WEB_DISCORD=$variant \
-              -DCLAW_BUILD_GAME=ON "${api[@]}"
-            bash ../public/scripts/quiet-build.sh cmake --build "$dir" --target Claw2
-          done
+          # One compile links both variants: OAuth into build/web, the Activity
+          # into build/web-activity (cmake/web/Variants.cmake).
+          api=(); [[ -n "${CLAW_LEADERBOARD_API:-}" ]] && api=(-DCLAW_WEB_DISCORD_API_ORIGIN="$CLAW_LEADERBOARD_API")
+          bash ../public/scripts/quiet-build.sh cmake -S . -B build/web -G Ninja -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
+            -DCMAKE_BUILD_TYPE=Release -DCLAW_WEB_DISCORD=OAUTH \
+            -DCLAW_WEB_ACTIVITY_OUTPUT_DIR="$PWD/build/web-activity" \
+            -DCLAW_BUILD_GAME=ON "${api[@]}"
+          bash ../public/scripts/quiet-build.sh cmake --build build/web --target Claw2 Claw2Activity
       - name: Deploy to GitHub Pages
         working-directory: source
         env: {GITHUB_TOKEN: '${{ github.token }}'}
